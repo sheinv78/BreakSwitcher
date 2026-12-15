@@ -11,6 +11,11 @@ fn main() {
         println!("cargo:rerun-if-changed={source}");
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Лицензии входят в EXE и остаются с программой при копировании одного файла.
+    for file in ["LICENSE", "THIRD_PARTY_NOTICES.txt"] {
+        println!("cargo:rerun-if-changed={file}");
+        fs::copy(file, out.join(file)).unwrap();
+    }
     let icons = Command::new("pwsh")
         .args([
             "-NoLogo",
@@ -35,6 +40,8 @@ fn main() {
 1 ICON "app.ico"
 2 ICON "tray-ru.ico"
 3 ICON "tray-eng.ico"
+LICENSE RCDATA "LICENSE"
+THIRD_PARTY_NOTICES RCDATA "THIRD_PARTY_NOTICES.txt"
 1 VERSIONINFO
 FILEVERSION {numbers},0
 PRODUCTVERSION {numbers},0

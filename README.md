@@ -83,3 +83,9 @@ cargo test --locked
 1. Измените версию в `Cargo.toml`, обновите `Cargo.lock`, README и историю версий. Прогоните проверки и соберите оба EXE.
 2. Для версии `X.Y.Z` создайте стабильный GitHub Release с тегом `vX.Y.Z`. Приложите `BreakSwitcher-X.Y.Z-win-x64-setup.exe`, `BreakSwitcher.exe` и оба файла `.sha256`.
 3. Проверьте наличие поля `digest` с SHA-256 у установщика в [метаданных релиза GitHub](https://docs.github.com/en/rest/releases/releases#get-the-latest-release). Затем проверьте обновление работающей предыдущей версии.
+
+## Лицензия
+
+BreakSwitcher распространяется по [лицензии MIT](LICENSE). © 2026 Vladimir Shein.
+
+Лицензии сторонних компонентов приведены в [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
