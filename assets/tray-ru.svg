@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>RU</title>
+  <path fill="#0643CE" d="M16 0H48Q64 0 64 16V48Q64 64 48 64H16Q0 64 0 48V16Q0 0 16 0Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M7 15H19C26 15 30 19 30 25.5C30 30 28 33.5 24 35L31 49H23.5L17.5 36H13.5V49H7ZM13.5 21V30H19C22 30 23.5 28.5 23.5 25.5S22 21 19 21Z"/>
+  <path fill="#FFFFFF" d="M34 15H40.5V37C40.5 41.5 42 43.5 46 43.5S51.5 41.5 51.5 37V15H58V37C58 45 54 49.5 46 49.5S34 45 34 37Z"/>
+</svg>
