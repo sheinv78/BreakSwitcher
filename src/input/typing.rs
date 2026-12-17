@@ -18,7 +18,7 @@ use windows_sys::Win32::{
     UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(15);
+const CARET_SETTLE_DELAY: Duration = Duration::from_millis(80);
 const OWN_INPUT: usize = 0x42525357;
 pub const REFRESH: u32 = WM_APP + 2;
 static REVISION: AtomicU64 = AtomicU64::new(0);
@@ -64,30 +64,44 @@ struct Typing {
     focus: Focus,
     start: Caret,
     end: Option<Caret>,
-    updated: Instant,
+    last_input: Instant,
     word: Word,
 }
 
 impl Typing {
-    fn valid(&self, focus: Focus) -> bool {
-        self.focus == focus && self.updated.elapsed() < TIMEOUT
+    fn before_input(previous: Option<Self>, focus: Focus, position: Caret) -> Self {
+        let (start, word) = match previous {
+            Some(t) if t.matches(focus, position) => (t.start, t.word),
+            _ => (position, Word::default()),
+        };
+        Self {
+            focus,
+            start,
+            end: None,
+            last_input: Instant::now(),
+            word,
+        }
     }
 
-    fn covers_word(&self, end: Caret) -> bool {
+    fn matches(&self, focus: Focus, position: Caret) -> bool {
+        self.focus == focus && self.end.is_none_or(|end| end == position)
+    }
+
+    fn covers_word(&self, focus: Focus, end: Caret) -> bool {
         // В пределах одной строки даже узкая буква должна сдвинуть курсор.
-        self.end.is_none_or(|saved| end == saved)
+        self.matches(focus, end)
             && end.1 == self.start.1
             && end.0 - self.start.0 >= self.word.text.chars().count() as i32
     }
 
-    fn observe(&mut self, focus: Focus, position: Caret) -> bool {
-        if !self.valid(focus) {
+    fn observe(&mut self, focus: Focus, position: Caret, now: Instant) -> bool {
+        if !self.matches(focus, position) {
             return false;
         }
-        // Событие клавиатуры приходит до отрисовки буквы. Запоминаем
-        // положение после обработки ввода и отслеживаем сдвиги без набора.
-        if self.updated.elapsed() >= Duration::from_millis(80) {
-            return *self.end.get_or_insert(position) == position;
+        // Время нужно только для отрисовки буквы. После этого отслеживаем
+        // сдвиги курсора независимо от длительности перерыва в наборе.
+        if self.end.is_none() && now.duration_since(self.last_input) >= CARET_SETTLE_DELAY {
+            self.end = Some(position);
         }
         true
     }
@@ -270,7 +284,7 @@ impl Watch {
                             focus,
                             start: position,
                             end: None,
-                            updated: Instant::now(),
+                            last_input: Instant::now(),
                             word: Word {
                                 overflow: true,
                                 ..Word::default()
@@ -279,7 +293,9 @@ impl Watch {
                     }
                 }
                 if let Ok(mut typing) = s.typing.lock()
-                    && typing.as_mut().is_some_and(|t| !t.observe(focus, position))
+                    && typing
+                        .as_mut()
+                        .is_some_and(|t| !t.observe(focus, position, Instant::now()))
                 {
                     *typing = None;
                     REVISION.fetch_add(1, Ordering::Relaxed);
@@ -366,17 +382,7 @@ fn record(session: &Session, previous: Option<Typing>, key: &KBDLLHOOKSTRUCT) ->
         return None;
     }
     language(focus.keyboard)?;
-    let mut typing = previous
-        .filter(|t| t.valid(focus) && t.end.is_none_or(|p| p == start))
-        .unwrap_or_else(|| Typing {
-            focus,
-            start,
-            end: None,
-            updated: Instant::now(),
-            word: Word::default(),
-        });
-    typing.updated = Instant::now();
-    typing.end = None;
+    let mut typing = Typing::before_input(previous, focus, start);
     if key.vkCode as u16 == VK_BACK {
         if !typing.word.overflow {
             typing.word.text.pop()?;
@@ -435,7 +441,12 @@ pub(super) fn recent(focus: Focus) -> Option<Recent> {
         Some(Recent {
             revision: REVISION.load(Ordering::Relaxed),
             position,
-            typing: s.typing.lock().ok()?.take().filter(|t| t.valid(focus))?,
+            typing: s
+                .typing
+                .lock()
+                .ok()?
+                .take()
+                .filter(|t| t.matches(focus, position))?,
             pending: s.typing.clone(),
         })
     })
@@ -477,7 +488,7 @@ impl Recent {
     pub(super) fn apply(self, focus: Focus, same_field: impl Fn() -> bool) -> Option<()> {
         let unchanged = || self.revision == REVISION.load(Ordering::Relaxed) && focus.unchanged();
         let mut typing = self.typing;
-        if !typing.valid(focus) || !typing.covers_word(self.position) {
+        if !typing.covers_word(focus, self.position) {
             return None;
         }
         let change = convert::change(&typing.word.text, false)?;
@@ -515,7 +526,7 @@ impl Recent {
             typing.focus.keyboard = target;
             typing.word.text = change.replacement;
             typing.end = None;
-            typing.updated = Instant::now();
+            typing.last_input = Instant::now();
             *pending = Some(typing);
         }
         Some(())
@@ -559,39 +570,93 @@ mod tests {
     }
 
     #[test]
-    fn rejects_stale_text_layout_changes_and_unexpected_caret_positions() {
+    fn keeps_the_word_during_idle_time_until_the_caret_moves() {
+        let focus = Focus {
+            generation: 0,
+            window: 15,
+            field: 22,
+            keyboard: 0x04090409,
+        };
+        let mut typing = Typing {
+            focus,
+            start: Caret(0, 10),
+            end: None,
+            last_input: Instant::now(),
+            word: typed("ghbdtn "),
+        };
+        let position = Caret(56, 10);
+        assert!(typing.observe(focus, position, typing.last_input + CARET_SETTLE_DELAY));
+        // Имитируем долгую паузу в наборе без ожидания в самом тесте.
+        let later = typing.last_input + Duration::from_secs(3600);
+        assert!(typing.observe(focus, position, later));
+        assert!(typing.covers_word(focus, position));
+        let change = convert::change(&typing.word.text, false).unwrap();
+        assert_eq!(change.replacement, "привет ");
+        assert!(!typing.observe(focus, Caret(48, 10), later));
+    }
+
+    #[test]
+    fn continues_the_same_word_after_a_break_between_letters() {
+        let focus = Focus {
+            generation: 0,
+            window: 15,
+            field: 22,
+            keyboard: 0x04090409,
+        };
+        let mut first = Typing::before_input(None, focus, Caret(0, 10));
+        first.word = typed("ghb");
+        let middle = Caret(24, 10);
+        let later = first.last_input + Duration::from_secs(60);
+        assert!(first.observe(focus, middle, later));
+        let mut continued = Typing::before_input(Some(first), focus, middle);
+        for ch in "dtn".chars() {
+            continued.word.push(ch);
+        }
+        assert_eq!(continued.word.text, "ghbdtn");
+        assert!(continued.start == Caret(0, 10));
+        assert!(continued.observe(focus, Caret(48, 10), later + Duration::from_secs(1)));
+        let moved = Typing::before_input(Some(continued), focus, middle);
+        assert!(moved.word.text.is_empty());
+        assert!(moved.start == middle);
+    }
+
+    #[test]
+    fn rejects_focus_layout_changes_and_unexpected_caret_positions() {
         let focus = Focus {
             generation: 0,
             window: 10,
             field: 10,
             keyboard: 0xf0c00409,
         };
-        let mut typing = Typing {
+        let typing = Typing {
             focus,
             start: Caret(40, 10),
             end: None,
-            updated: Instant::now(),
+            last_input: Instant::now(),
             word: typed("ghbdtn"),
         };
-        assert!(typing.valid(focus));
-        assert!(!typing.valid(Focus {
-            generation: 2,
-            ..focus
-        }));
-        assert!(!typing.valid(Focus {
-            window: 11,
-            ..focus
-        }));
-        assert!(!typing.valid(Focus {
-            keyboard: 0xf0c10419,
-            ..focus
-        }));
-        assert!(typing.covers_word(Caret(90, 10)));
-        for end in [Caret(40, 10), Caret(10, 10), Caret(43, 10), Caret(90, 40)] {
-            assert!(!typing.covers_word(end));
+        let position = Caret(90, 10);
+        assert!(typing.covers_word(focus, position));
+        for changed in [
+            Focus {
+                generation: 2,
+                ..focus
+            },
+            Focus {
+                window: 11,
+                ..focus
+            },
+            Focus { field: 12, ..focus },
+            Focus {
+                keyboard: 0xf0c10419,
+                ..focus
+            },
+        ] {
+            assert!(!typing.covers_word(changed, position));
         }
-        typing.updated -= TIMEOUT;
-        assert!(!typing.valid(focus));
+        for end in [Caret(40, 10), Caret(10, 10), Caret(43, 10), Caret(90, 40)] {
+            assert!(!typing.covers_word(focus, end));
+        }
     }
 
     #[test]
@@ -606,14 +671,17 @@ mod tests {
             focus,
             start: Caret(0, 10),
             end: None,
-            updated: Instant::now() - Duration::from_millis(300),
+            last_input: Instant::now(),
             word: typed("ghbdtn"),
         };
-        assert!(typing.observe(focus, Caret(48, 10)));
-        assert!(typing.covers_word(Caret(48, 10)));
-        assert!(!typing.covers_word(Caret(40, 10)));
-        assert!(!typing.observe(focus, Caret(40, 10)));
-        assert!(!typing.observe(Focus { field: 23, ..focus }, Caret(48, 10)));
+        let ready = typing.last_input + CARET_SETTLE_DELAY;
+        assert!(typing.observe(focus, Caret(0, 10), typing.last_input));
+        assert!(typing.end.is_none());
+        assert!(typing.observe(focus, Caret(48, 10), ready));
+        assert!(typing.covers_word(focus, Caret(48, 10)));
+        assert!(!typing.covers_word(focus, Caret(40, 10)));
+        assert!(!typing.observe(focus, Caret(40, 10), ready));
+        assert!(!typing.observe(Focus { field: 23, ..focus }, Caret(48, 10), ready));
     }
 
     #[test]
