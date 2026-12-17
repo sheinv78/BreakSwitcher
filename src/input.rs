@@ -169,6 +169,48 @@ fn text(range: &IUIAutomationTextRange) -> Option<String> {
     String::from_utf16(&content).ok()
 }
 
+fn before_caret(field: &IUIAutomationTextRange, caret: &IUIAutomationTextRange) -> Option<String> {
+    unsafe {
+        let start = TextPatternRangeEndpoint_Start;
+        let end = TextPatternRangeEndpoint_End;
+        // В конце contenteditable Chromium может поместить курсор сразу
+        // за последним текстовым узлом.
+        let past_end = caret.CompareEndpoints(end, field, end).ok()? > 0;
+
+        let mut count = (LIMIT + 1) as i32;
+        while count > 0 {
+            let prefix = caret.Clone().ok()?;
+            prefix
+                .MoveEndpointByUnit(start, TextUnit_Character, -count)
+                .ok()?;
+            // В Chromium шаг назад может попасть в переписку над полем.
+            // Ограничиваем диапазон до GetText, пока текст ещё не прочитан.
+            let position = prefix.CompareEndpoints(start, field, start).ok()?;
+            if position < 0 {
+                prefix.MoveEndpointByRange(start, field, start).ok()?;
+            }
+            if past_end {
+                prefix.MoveEndpointByRange(end, field, end).ok()?;
+            }
+            let value = prefix.GetText((LIMIT + 2) as i32).ok()?;
+            if value.len() <= LIMIT + 1 {
+                let context = String::from_utf16(&value).ok()?;
+                // В укороченном диапазоне нужно видеть границу слова,
+                // иначе можно исправить только его хвост.
+                let words = context.trim_end_matches([' ', '\u{a0}']);
+                if position > 0 && !words.is_empty() && !words.contains(char::is_whitespace) {
+                    return None;
+                }
+                return Some(context);
+            }
+            // Один TextUnit_Character может занимать несколько единиц UTF-16.
+            // GetText обрезает конец, поэтому заново отсчитываем от курсора.
+            count /= 2;
+        }
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Access {
     Protected,
@@ -297,18 +339,10 @@ impl Edit {
             let context = if selected {
                 text(&original)?
             } else {
-                let prefix = original.Clone().ok()?;
-                let count = (LIMIT + 1) as i32;
-                prefix
-                    .MoveEndpointByUnit(start, TextUnit_Character, -count)
-                    .ok()?;
-                let value = text(&prefix)?;
-                if value.encode_utf16().count() > count as usize {
-                    return None;
-                }
-                value
+                before_caret(&pattern.DocumentRange().ok()?, &original)?
             };
-            if !selected && context.rsplit(['\n', '\r']).next()?.trim().is_empty() {
+            // Пустой абзац Chromium иногда представлен символом объекта U+FFFC.
+            if !selected && matches!(context.rsplit(['\n', '\r']).next()?.trim(), "" | "\u{fffc}") {
                 return Some(Action::Toggle);
             }
             let change = convert::change(&context, selected)?;
@@ -362,14 +396,77 @@ fn events(value: &str) -> Vec<INPUT> {
         .collect()
 }
 
+// При первом обращении к UI Automation Chromium (в том числе WebView в
+// VS Code) может вернуть View, пока строит дерево доступности страницы.
+fn focused_field(client: &IUIAutomation2, focus: Focus) -> Option<(IUIAutomationElement, Access)> {
+    unsafe {
+        let initial = client.GetFocusedElement().ok()?;
+        let mode = access(&initial, focus)?;
+        let pending = mode == Access::LayoutOnly
+            && initial.CurrentControlType().ok() == Some(UIA_PaneControlTypeId)
+            && initial
+                .CurrentHasKeyboardFocus()
+                .is_ok_and(|v| !v.as_bool())
+            && initial.CurrentFrameworkId().is_ok_and(|id| id == "Chrome")
+            && initial.CurrentClassName().is_ok_and(|name| name == "View");
+        if !pending {
+            return Some((initial, mode));
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let interval = Duration::from_millis(15);
+        while Instant::now() + interval <= deadline {
+            std::thread::sleep(interval);
+            if !focus.unchanged() {
+                return None;
+            }
+            let field = client.GetFocusedElement().ok()?;
+            if client.CompareElements(&initial, &field).ok()?.as_bool() {
+                continue;
+            }
+            // В одном HWND бывают разные панели. Принимаем только поле
+            // с реальным фокусом внутри первоначального контейнера.
+            if !field.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || field.CurrentControlType().ok()? != UIA_EditControlTypeId
+                || !is_descendant(client, &initial, &field, deadline)?
+                || !focus.unchanged()
+            {
+                return None;
+            }
+            let mode = access(&field, focus)?;
+            // Запомненное по системному курсору слово относится к старому элементу.
+            return (mode != Access::Caret).then_some((field, mode));
+        }
+        Some((initial, mode))
+    }
+}
+
+fn is_descendant(
+    client: &IUIAutomation2,
+    container: &IUIAutomationElement,
+    field: &IUIAutomationElement,
+    deadline: Instant,
+) -> Option<bool> {
+    unsafe {
+        let walker = client.RawViewWalker().ok()?;
+        let mut node = field.clone();
+        while Instant::now() < deadline {
+            node = walker.GetParentElement(&node).ok()?;
+            if client.CompareElements(container, &node).ok()?.as_bool() {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
 fn correct(focus: Focus, started: Instant, recent: Option<typing::Recent>) -> Option<()> {
     unsafe {
         let client = automation()?;
         if !focus.unchanged() {
             return None;
         }
-        let element = client.GetFocusedElement().ok()?;
-        let mode = access(&element, focus)?;
+        let (element, mode) = focused_field(&client, focus)?;
         let same_field = || {
             let live = client.GetFocusedElement().ok()?;
             (client.CompareElements(&element, &live).ok()?.as_bool()
@@ -534,6 +631,17 @@ mod tests {
                         .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as _))
                         .unwrap()
                 });
+                let root = client.GetRootElement().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(1);
+                assert_eq!(is_descendant(&client, &root, &normal, deadline), Some(true));
+                assert_ne!(
+                    is_descendant(&client, &password, &normal, deadline),
+                    Some(true)
+                );
+                assert_eq!(
+                    is_descendant(&client, &root, &normal, Instant::now()),
+                    Some(false)
+                );
                 let focus = Focus {
                     generation: 0,
                     window: fields[0],
@@ -553,6 +661,23 @@ mod tests {
                 assert_eq!(edit.before, "Ghbdtn");
                 assert_eq!(edit.after, "Привет");
                 assert!(edit.matches(&edit.original));
+                // Имитируем WebView: перед полем в общем дереве есть текст
+                // «one », до которого можно дойти через MoveEndpointByUnit.
+                let field = edit.pattern.DocumentRange().unwrap();
+                field
+                    .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, 4)
+                    .unwrap();
+                assert_eq!(
+                    before_caret(&field, &edit.original).as_deref(),
+                    Some("Ghbdtn")
+                );
+                field
+                    .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, -1)
+                    .unwrap();
+                assert_eq!(
+                    before_caret(&field, &edit.original).as_deref(),
+                    Some("Ghbdt")
+                );
                 edit.range.Select().unwrap();
                 assert!(edit.matches(&edit.range));
                 // Передаём символы непосредственно скрытому полю без глобального SendInput.

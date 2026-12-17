@@ -10,12 +10,12 @@
 
 ## Установка
 
-Скачайте один из файлов [версии 0.1.6](https://github.com/sheinv78/BreakSwitcher/releases/tag/v0.1.6).
+Скачайте один из файлов [версии 0.1.7](https://github.com/sheinv78/BreakSwitcher/releases/tag/v0.1.7).
 
 | Файл | Что произойдёт |
 | --- | --- |
-| [Установщик Windows x64](https://github.com/sheinv78/BreakSwitcher/releases/download/v0.1.6/BreakSwitcher-0.1.6-win-x64-setup.exe) | Мастер установит программу для текущего пользователя, добавит ярлык в меню «Пуск» и запустит её. |
-| [Переносная версия](https://github.com/sheinv78/BreakSwitcher/releases/download/v0.1.6/BreakSwitcher.exe) | Запустится переносная копия. Достаточно одного файла. У неё нет автозапуска и проверки обновлений. |
+| [Установщик Windows x64](https://github.com/sheinv78/BreakSwitcher/releases/download/v0.1.7/BreakSwitcher-0.1.7-win-x64-setup.exe) | Мастер установит программу для текущего пользователя, добавит ярлык в меню «Пуск» и запустит её. |
+| [Переносная версия](https://github.com/sheinv78/BreakSwitcher/releases/download/v0.1.7/BreakSwitcher.exe) | Запустится переносная копия. Достаточно одного файла. У неё нет автозапуска и проверки обновлений. |
 
 Права администратора не нужны. Файлы без цифровой подписи. Рядом с каждым EXE лежит файл `.sha256` для проверки целостности.
 

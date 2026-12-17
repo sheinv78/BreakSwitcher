@@ -27,7 +27,7 @@ pub fn change(text: &str, selected: bool) -> Option<Change<'_>> {
         text
     } else {
         // Пробелы после слова возвращаем вместе со словом, курсор остаётся на месте.
-        let word_end = text.trim_end_matches(' ');
+        let word_end = text.trim_end_matches([' ', '\u{a0}']);
         let word = word_end.rsplit(char::is_whitespace).next()?;
         &text[word_end.len() - word.len()..]
     };
@@ -44,7 +44,7 @@ pub fn change(text: &str, selected: bool) -> Option<Change<'_>> {
     let replacement = original
         .chars()
         .map(|c| {
-            if c == ' ' {
+            if matches!(c, ' ' | '\u{a0}') {
                 return Some(c);
             }
             let index = source.chars().position(|key| key == c)?;
@@ -69,6 +69,10 @@ mod tests {
         assert_eq!(result.replacement, "Привет  ");
         assert_eq!(result.target, Layout::Russian);
         assert_eq!(change("руддщ", false).unwrap().replacement, "hello");
+        assert_eq!(
+            change("one ghbdtn\u{a0}", false).unwrap().replacement,
+            "привет\u{a0}"
+        );
     }
 
     #[test]
