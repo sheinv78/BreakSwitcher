@@ -3,6 +3,7 @@
 mod convert;
 mod http;
 mod input;
+mod panel;
 mod update;
 use std::{
     ptr::{null, null_mut},
@@ -10,7 +11,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -39,6 +40,8 @@ fn tray(hwnd: HWND, operation: NOTIFY_ICON_MESSAGE) -> bool {
             Some(convert::Layout::English) => (3, "ENG"),
             None => (1, "Pause/Break"),
         };
+        let paused = input::paused();
+        let resource = if paused { resource + 3 } else { resource };
         // В окне храним номер последнего значка, принятого Проводником.
         if operation == NIM_MODIFY && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == resource {
             return true;
@@ -53,7 +56,11 @@ fn tray(hwnd: HWND, operation: NOTIFY_ICON_MESSAGE) -> bool {
             GetSystemMetrics(SM_CYSMICON),
             LR_SHARED,
         );
-        let tip = format!("BreakSwitcher {} · {label}", env!("CARGO_PKG_VERSION"));
+        let status = if paused { "На паузе · " } else { "" };
+        let tip = format!(
+            "BreakSwitcher {} · {status}{label}",
+            env!("CARGO_PKG_VERSION")
+        );
         for (dst, src) in icon.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = src;
         }
@@ -66,29 +73,37 @@ fn tray(hwnd: HWND, operation: NOTIFY_ICON_MESSAGE) -> bool {
     }
 }
 
-fn menu(hwnd: HWND) {
+fn register_hotkey(hwnd: HWND) -> bool {
+    unsafe { RegisterHotKey(hwnd, HOTKEY, MOD_NOREPEAT, VK_PAUSE as u32) != 0 }
+}
+
+fn toggle(hwnd: HWND, watch: &mut Option<input::Watch>) -> Result<(), *const u16> {
+    if watch.is_some() {
+        if unsafe { UnregisterHotKey(hwnd, HOTKEY) } == 0 {
+            return Err(w!("Не удалось освободить Pause/Break."));
+        }
+        input::set_paused(true);
+        *watch = None;
+    } else {
+        if !register_hotkey(hwnd) {
+            return Err(w!(
+                "Не удалось занять Pause/Break. Освободите клавишу и нажмите «Запустить» ещё раз."
+            ));
+        }
+        input::set_paused(false);
+        *watch = Some(input::Watch::start(hwnd));
+    }
+    Ok(())
+}
+
+fn refresh_tray(hwnd: HWND) {
     unsafe {
-        let mut cursor = POINT::default();
-        if GetCursorPos(&mut cursor) == 0 {
-            return;
-        }
-        let popup = CreatePopupMenu();
-        if popup.is_null() {
-            return;
-        }
-        AppendMenuW(popup, MF_STRING, 1, w!("Выход"));
-        SetForegroundWindow(hwnd);
-        let action = TrackPopupMenu(
-            popup,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            cursor.x,
-            cursor.y,
-            0,
-            hwnd,
-            null(),
-        );
-        DestroyMenu(popup);
-        PostMessageW(hwnd, if action == 1 { WM_CLOSE } else { WM_NULL }, 0, 0);
+        let action = if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+            NIM_ADD
+        } else {
+            NIM_MODIFY
+        };
+        tray(hwnd, action);
     }
 }
 
@@ -97,17 +112,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         match msg {
             WM_HOTKEY if wp == HOTKEY as usize => input::on_break(),
             WM_TIMER if wp == LAYOUT_TIMER && GetForegroundWindow() != hwnd => {
-                let action = if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
-                    NIM_ADD
-                } else {
-                    NIM_MODIFY
-                };
-                tray(hwnd, action);
+                refresh_tray(hwnd);
             }
-            TRAY if matches!(lp as u32, WM_RBUTTONUP | WM_LBUTTONUP) => menu(hwnd),
+            TRAY if lp as u32 == WM_RBUTTONUP => {
+                PostMessageW(hwnd, WM_COMMAND, panel::MENU, 0);
+            }
+            TRAY if lp as u32 == WM_LBUTTONUP => {
+                PostMessageW(hwnd, WM_COMMAND, panel::OPEN, 0);
+            }
             WM_DESTROY => {
                 KillTimer(hwnd, LAYOUT_TIMER);
-                UnregisterHotKey(hwnd, HOTKEY);
+                if !input::paused() {
+                    input::set_paused(true);
+                    UnregisterHotKey(hwnd, HOTKEY);
+                }
                 tray(hwnd, NIM_DELETE);
                 PostQuitMessage(0);
             }
@@ -137,13 +155,14 @@ fn run() -> Result<(), *const u16> {
             return Err(w!("Не удалось зарегистрировать окно."));
         }
         RESTART.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
-        let title: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(
-            std::env::current_exe()
-                .map_err(|_| w!("Не удалось определить путь к программе."))?
-                .as_os_str(),
-        )
-        .chain([0])
-        .collect();
+        let exe =
+            std::env::current_exe().map_err(|_| w!("Не удалось определить путь к программе."))?;
+        let dir = exe
+            .parent()
+            .ok_or(w!("Не удалось определить папку программы."))?;
+        let title: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(exe.as_os_str())
+            .chain([0])
+            .collect();
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CLASS,
@@ -161,7 +180,13 @@ fn run() -> Result<(), *const u16> {
         if hwnd.is_null() {
             return Err(w!("Не удалось создать окно."));
         }
-        if RegisterHotKey(hwnd, HOTKEY, MOD_NOREPEAT, VK_PAUSE as u32) == 0 {
+        let mut updater = update::Updater::new(dir);
+        let dialog = panel::create(hwnd, updater.status());
+        if dialog.is_null() {
+            DestroyWindow(hwnd);
+            return Err(w!("Не удалось создать окно управления."));
+        }
+        if !register_hotkey(hwnd) {
             DestroyWindow(hwnd);
             return Err(w!(
                 "Не удалось занять Pause/Break. Закройте другие переключатели раскладки и запустите BreakSwitcher снова."
@@ -171,9 +196,56 @@ fn run() -> Result<(), *const u16> {
             DestroyWindow(hwnd);
             return Err(w!("Не удалось добавить значок в область уведомлений."));
         }
-        update::start();
+        let mut watch = Some(input::Watch::start(hwnd));
+        updater.tick(false);
+        panel::update_check(dialog, updater.status());
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            let timer = message.hwnd == hwnd
+                && message.message == WM_TIMER
+                && message.wParam == LAYOUT_TIMER;
+            if timer {
+                let previous = updater.status();
+                updater.tick(false);
+                if updater.status() != previous {
+                    panel::update_check(dialog, updater.status());
+                }
+            }
+            if let Some(watch) = &mut watch
+                && (message.message == input::REFRESH || timer)
+            {
+                watch.refresh();
+            }
+            if message.message == input::REFRESH {
+                continue;
+            }
+            if message.hwnd == hwnd && message.message == WM_COMMAND {
+                match message.wParam {
+                    panel::MENU => panel::menu(hwnd, updater.status()),
+                    panel::OPEN => panel::show(dialog),
+                    panel::CHECK if updater.status().can_check() => {
+                        updater.tick(true);
+                        panel::update_check(dialog, updater.status());
+                    }
+                    panel::TOGGLE => match toggle(hwnd, &mut watch) {
+                        Ok(()) => {
+                            panel::update(dialog);
+                            refresh_tray(hwnd);
+                        }
+                        Err(reason) => {
+                            MessageBoxW(hwnd, reason, w!("BreakSwitcher"), MB_OK | MB_ICONWARNING);
+                        }
+                    },
+                    panel::EXIT => {
+                        DestroyWindow(hwnd);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if IsWindowVisible(dialog) != 0 && IsDialogMessageW(dialog, &message) != 0 {
+                continue;
+            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }

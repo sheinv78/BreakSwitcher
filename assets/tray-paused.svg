@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Пауза</title>
+  <path fill="#414D63" d="M16 0H48Q64 0 64 16V48Q64 64 48 64H16Q0 64 0 48V16Q0 0 16 0Z"/>
+  <path fill="#FFCA32" d="M16 14H28V50H16ZM36 14H48V50H36Z"/>
+</svg>

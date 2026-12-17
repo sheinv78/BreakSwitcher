@@ -1,22 +1,41 @@
 use crate::convert::{self, LIMIT, Layout};
 use std::{
     ptr::null_mut,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 use windows::Win32::{System::Com::*, UI::Accessibility::*};
 use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
+mod typing;
+pub use typing::{REFRESH, Watch};
+
+// Каждый запуск получает свой номер. Отложенная проверка из предыдущего
+// запуска не должна завершить замену даже после быстрого снятия паузы.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn paused() -> bool {
+    GENERATION.load(Ordering::Acquire) & 1 != 0
+}
+
+pub fn set_paused(value: bool) {
+    // Управляет состоянием только поток трея.
+    if paused() != value {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 // Дескрипторы нужны только для сравнения с фокусом и запроса смены раскладки.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Focus {
+    generation: u64,
     window: usize,
     field: usize,
     keyboard: usize,
 }
 
 impl Focus {
-    fn current() -> Option<Self> {
+    fn snapshot() -> Option<(Self, GUITHREADINFO)> {
         unsafe {
             let window = GetForegroundWindow();
             let mut info = GUITHREADINFO {
@@ -32,19 +51,56 @@ impl Focus {
             }
             let thread = GetWindowThreadProcessId(info.hwndFocus, null_mut());
             let keyboard = GetKeyboardLayout(thread) as usize;
-            Some(Self {
-                window: window as usize,
-                field: info.hwndFocus as usize,
-                keyboard,
-            })
+            Some((
+                Self {
+                    generation: GENERATION.load(Ordering::Acquire),
+                    window: window as usize,
+                    field: info.hwndFocus as usize,
+                    keyboard,
+                },
+                info,
+            ))
         }
     }
 
+    fn current() -> Option<Self> {
+        Self::snapshot().map(|(focus, _)| focus)
+    }
+
     fn unchanged(self) -> bool {
-        Self::current() == Some(self)
+        !paused()
+            && Self::current() == Some(self)
             && [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_LBUTTON]
                 .iter()
                 .all(|&key| unsafe { GetAsyncKeyState(key as i32) >= 0 })
+    }
+
+    fn switch(self, target: usize) {
+        if target != self.keyboard && !paused() && Self::current() == Some(self) {
+            unsafe {
+                PostMessageW(
+                    self.field as _,
+                    WM_INPUTLANGCHANGEREQUEST,
+                    0,
+                    target as isize,
+                );
+            }
+        }
+    }
+
+    fn toggle(self) -> Option<()> {
+        let target = keyboard(self.keyboard, opposite(self.keyboard)?)?;
+        if self.unchanged() {
+            self.switch(target);
+        }
+        Some(())
+    }
+}
+
+fn opposite(current: usize) -> Option<Layout> {
+    match language(current)? {
+        Layout::Russian => Some(Layout::English),
+        Layout::English => Some(Layout::Russian),
     }
 }
 
@@ -113,6 +169,85 @@ fn text(range: &IUIAutomationTextRange) -> Option<String> {
     String::from_utf16(&content).ok()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Protected,
+    ReadOnly,
+    Text,
+    Caret,
+    LayoutOnly,
+}
+
+fn available(element: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> Option<bool> {
+    let value = unsafe { element.GetCurrentPropertyValue(id).ok()? };
+    bool::try_from(&value).ok()
+}
+
+// Проверка возможностей не запрашивает ни значение поля, ни выделение.
+// Ошибка провайдера не разрешает переход к исправлению по курсору.
+fn access(element: &IUIAutomationElement, focus: Focus) -> Option<Access> {
+    unsafe {
+        if !element.CurrentIsEnabled().ok()?.as_bool() {
+            return None;
+        }
+        if element.CurrentIsPassword().ok()?.as_bool() {
+            return Some(Access::Protected);
+        }
+        if available(element, UIA_IsValuePatternAvailablePropertyId)? {
+            let value = element
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()?;
+            if value.CurrentIsReadOnly().ok()?.as_bool() {
+                return Some(Access::ReadOnly);
+            }
+        }
+        if available(element, UIA_IsLegacyIAccessiblePatternAvailablePropertyId)? {
+            let legacy = element
+                .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                    UIA_LegacyIAccessiblePatternId,
+                )
+                .ok()?;
+            let state = legacy.CurrentState().ok()?;
+            if state & STATE_SYSTEM_PROTECTED != 0 {
+                return Some(Access::Protected);
+            }
+            if state & STATE_SYSTEM_READONLY != 0 {
+                return Some(Access::ReadOnly);
+            }
+        }
+        if available(element, UIA_IsTextPatternAvailablePropertyId)? {
+            return Some(Access::Text);
+        }
+        let kind = element.CurrentControlType().ok()?;
+        let owner = element.CurrentNativeWindowHandle().ok()?.0 as usize;
+        if [
+            UIA_EditControlTypeId,
+            UIA_DocumentControlTypeId,
+            UIA_CustomControlTypeId,
+            UIA_WindowControlTypeId,
+            UIA_PaneControlTypeId,
+        ]
+        .contains(&kind)
+            && element.CurrentHasKeyboardFocus().ok()?.as_bool()
+            && (owner == focus.field || (owner == 0 && kind == UIA_EditControlTypeId))
+        {
+            Some(Access::Caret)
+        } else {
+            Some(Access::LayoutOnly)
+        }
+    }
+}
+
+fn automation() -> Option<IUIAutomation2> {
+    unsafe {
+        let client: IUIAutomation2 =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        client.SetConnectionTimeout(350).ok()?;
+        client.SetTransactionTimeout(350).ok()?;
+        Some(client)
+    }
+}
+
 struct Edit {
     original: IUIAutomationTextRange,
     range: IUIAutomationTextRange,
@@ -120,15 +255,19 @@ struct Edit {
     before: String,
     after: String,
     target: Layout,
+    selected: bool,
+}
+
+enum Action {
+    Toggle,
+    Replace(Edit),
 }
 
 impl Edit {
-    fn read(element: &IUIAutomationElement) -> Option<Self> {
+    fn read(element: &IUIAutomationElement) -> Option<Action> {
         unsafe {
             if element.CurrentIsPassword().ok()?.as_bool()
                 || !element.CurrentIsEnabled().ok()?.as_bool()
-                || ![UIA_EditControlTypeId, UIA_DocumentControlTypeId]
-                    .contains(&element.CurrentControlType().ok()?)
             {
                 return None;
             }
@@ -169,6 +308,9 @@ impl Edit {
                 }
                 value
             };
+            if !selected && context.rsplit(['\n', '\r']).next()?.trim().is_empty() {
+                return Some(Action::Toggle);
+            }
             let change = convert::change(&context, selected)?;
             if !selected {
                 let count = change.original.chars().count() as i32;
@@ -183,14 +325,15 @@ impl Edit {
             if text(&range)? != change.original {
                 return None;
             }
-            Some(Self {
+            Some(Action::Replace(Self {
                 original,
                 range,
                 pattern,
                 before: change.original.to_owned(),
                 after: change.replacement,
                 target: change.target,
-            })
+                selected,
+            }))
         }
     }
 
@@ -219,74 +362,99 @@ fn events(value: &str) -> Vec<INPUT> {
         .collect()
 }
 
-fn correct(focus: Focus, started: Instant) -> Option<()> {
+fn correct(focus: Focus, started: Instant, recent: Option<typing::Recent>) -> Option<()> {
     unsafe {
-        let client: IUIAutomation2 =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
-        client.SetConnectionTimeout(350).ok()?;
-        client.SetTransactionTimeout(350).ok()?;
+        let client = automation()?;
         if !focus.unchanged() {
             return None;
         }
         let element = client.GetFocusedElement().ok()?;
-        let edit = Edit::read(&element)?;
+        let mode = access(&element, focus)?;
+        let same_field = || {
+            let live = client.GetFocusedElement().ok()?;
+            (client.CompareElements(&element, &live).ok()?.as_bool()
+                && (mode == Access::Protected || !live.CurrentIsPassword().ok()?.as_bool())
+                && live.CurrentIsEnabled().ok()?.as_bool()
+                && started.elapsed() < Duration::from_millis(1200)
+                && focus.unchanged())
+            .then_some(live)
+        };
+        match mode {
+            Access::Protected | Access::LayoutOnly => {
+                same_field()?;
+                return focus.toggle();
+            }
+            Access::ReadOnly => return None,
+            Access::Caret => {
+                let live = same_field()?;
+                if access(&live, focus)? != mode {
+                    return None;
+                }
+                return match recent {
+                    Some(word) => word.apply(focus, || {
+                        same_field().and_then(|e| access(&e, focus)) == Some(Access::Caret)
+                    }),
+                    None => focus.toggle(),
+                };
+            }
+            Access::Text => {}
+        }
+        let Action::Replace(edit) = Edit::read(&element)? else {
+            same_field()?;
+            return focus.toggle();
+        };
         let target = keyboard(focus.keyboard, edit.target)?;
         let input = events(&edit.after);
-        let ready = |confirm_selection: bool| {
-            // Провайдер может кэшировать текст на время жизни полученного элемента.
-            let Ok(live) = client.GetFocusedElement() else {
-                return false;
-            };
-            client
-                .CompareElements(&element, &live)
-                .is_ok_and(|v| v.as_bool())
-                && live.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
-                && (!confirm_selection
-                    || live
-                        .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                        .ok()
-                        .and_then(|p| selection(&p))
-                        .and_then(|r| text(&r))
-                        .as_deref()
-                        == Some(&edit.before))
-                && started.elapsed().as_millis() < 1200
-                && focus.unchanged()
-        };
-        if !edit.matches(&edit.original) || !ready(false) {
+        if !edit.matches(&edit.original) {
             return None;
         }
-        edit.range.Select().ok()?;
-        if !edit.matches(&edit.range) || !ready(true) {
-            if focus.unchanged() && edit.matches(&edit.range) {
-                let _ = edit.original.Select();
+        same_field()?;
+        if !edit.selected {
+            edit.range.Select().ok()?;
+        }
+        // В Chromium результат Select приходит асинхронно. Ждём только пока
+        // редактор показывает исходный курсор, чужое выделение не трогаем.
+        let requested = Instant::now();
+        loop {
+            let live = same_field()?;
+            let pattern = live
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .ok()?;
+            let range = selection(&pattern)?;
+            if range.Compare(&edit.range).ok()?.as_bool() && text(&range)? == edit.before {
+                break;
             }
-            return None;
+            if edit.selected
+                || requested.elapsed() >= Duration::from_millis(300)
+                || !range.Compare(&edit.original).ok()?.as_bool()
+                || text(&edit.range)? != edit.before
+            {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
+        same_field()?;
         let sent = SendInput(
             input.len() as u32,
             input.as_ptr(),
             size_of::<INPUT>() as i32,
         );
-        if sent == 0 && focus.unchanged() {
+        if sent == 0 && !edit.selected && same_field().is_some() && edit.matches(&edit.range) {
             let _ = edit.original.Select();
         }
         if sent as usize != input.len() {
             return None;
         }
-        if target != focus.keyboard && Focus::current() == Some(focus) {
-            PostMessageW(
-                focus.field as _,
-                WM_INPUTLANGCHANGEREQUEST,
-                0,
-                target as isize,
-            );
-        }
+        focus.switch(target);
         Some(())
     }
 }
 
 pub fn on_break() {
     static BUSY: AtomicBool = AtomicBool::new(false);
+    if paused() {
+        return;
+    }
     let Some(focus) = Focus::current() else {
         return;
     };
@@ -294,12 +462,13 @@ pub fn on_break() {
         return;
     }
     let started = Instant::now();
+    let recent = typing::recent(focus);
     // Запросы к провайдеру интерфейса выполняются вне потока трея.
     if std::thread::Builder::new()
         .spawn(move || {
             unsafe {
                 if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-                    correct(focus, started);
+                    correct(focus, started, recent);
                     CoUninitialize();
                 }
             }
@@ -318,7 +487,10 @@ mod tests {
     #[test]
     fn reads_and_selects_only_the_word_in_a_native_edit() {
         use std::ptr::null;
-        use windows_sys::{Win32::UI::Controls::EM_SETSEL, core::w};
+        use windows_sys::{
+            Win32::UI::Controls::{EM_SETPASSWORDCHAR, EM_SETREADONLY, EM_SETSEL},
+            core::w,
+        };
         // Скрытые поля принадлежат только тесту. Фокус, клавиатуру и буфер не трогаем.
         let (tx, rx) = std::sync::mpsc::channel();
         let owner = std::thread::spawn(move || unsafe {
@@ -362,9 +534,22 @@ mod tests {
                         .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as _))
                         .unwrap()
                 });
+                let focus = Focus {
+                    generation: 0,
+                    window: fields[0],
+                    field: fields[0],
+                    keyboard: 0x409,
+                };
+                assert_eq!(access(&normal, focus), Some(Access::Text));
+                assert_eq!(access(&password, focus), Some(Access::Protected));
+                assert_eq!(access(&locked, focus), Some(Access::ReadOnly));
                 assert!(Edit::read(&password).is_none());
                 assert!(Edit::read(&locked).is_none());
-                let edit = Edit::read(&normal).expect("Editable text range");
+                let read = |field: &IUIAutomationElement| match Edit::read(field) {
+                    Some(Action::Replace(edit)) => edit,
+                    _ => panic!("Expected editable text range"),
+                };
+                let edit = read(&normal);
                 assert_eq!(edit.before, "Ghbdtn");
                 assert_eq!(edit.after, "Привет");
                 assert!(edit.matches(&edit.original));
@@ -384,7 +569,7 @@ mod tests {
                         .ElementFromHandle(windows::Win32::Foundation::HWND(fields[0] as _))
                         .unwrap()
                 };
-                let reverse = Edit::read(&refresh()).unwrap();
+                let reverse = read(&refresh());
                 assert_eq!(reverse.before, "Привет");
                 assert_eq!(reverse.after, "Ghbdtn");
                 reverse.range.Select().unwrap();
@@ -405,7 +590,23 @@ mod tests {
                 );
                 SendMessageW(fields[0] as _, EM_SETSEL, 0, 3);
                 assert!(!edit.matches(&edit.range));
-                assert_eq!(Edit::read(&normal).unwrap().before, "one");
+                let selected = read(&normal);
+                assert!(selected.selected);
+                assert_eq!(selected.before, "one");
+                // Проверяем смену свойств одного поля без смены дескриптора.
+                let hwnd = fields[0] as _;
+                SendMessageW(hwnd, EM_SETPASSWORDCHAR, '*' as usize, 0);
+                assert_eq!(access(&refresh(), focus), Some(Access::Protected));
+                assert!(Edit::read(&refresh()).is_none());
+                SendMessageW(hwnd, EM_SETPASSWORDCHAR, 0, 0);
+                assert_eq!(access(&refresh(), focus), Some(Access::Text));
+                assert_eq!(read(&refresh()).before, "one");
+                SendMessageW(hwnd, EM_SETREADONLY, 1, 0);
+                assert_eq!(access(&refresh(), focus), Some(Access::ReadOnly));
+                assert!(Edit::read(&refresh()).is_none());
+                SendMessageW(hwnd, EM_SETREADONLY, 0, 0);
+                SetWindowTextW(fields[0] as _, w!(""));
+                assert!(matches!(Edit::read(&refresh()), Some(Action::Toggle)));
             }
             CoUninitialize();
             PostThreadMessageW(thread, WM_QUIT, 0, 0);
@@ -445,6 +646,13 @@ mod tests {
             None
         );
         assert_eq!(choose_layout(0x04070407, Layout::Russian, &layouts), None);
+    }
+
+    #[test]
+    fn toggles_custom_pairs_only_for_supported_layouts() {
+        assert_eq!(opposite(0xf0c00409), Some(Layout::Russian));
+        assert_eq!(opposite(0xf0c10419), Some(Layout::English));
+        assert_eq!(opposite(0x04070407), None);
     }
 
     #[test]

@@ -7,15 +7,28 @@ $assets = Join-Path (Split-Path $PSScriptRoot -Parent) 'assets'
 $sizes = 16,20,24,28,32,36,40,44,48,56,64
 
 # Значки состоят только из залитых контуров SVG. WPF понимает команды атрибута d.
-foreach ($name in 'tray-ru','tray-eng') {
-    [xml]$svg = Get-Content -LiteralPath (Join-Path $assets "$name.svg") -Raw -Encoding UTF8
+foreach ($name in 'tray-ru','tray-eng','tray-paused','tray-ru-paused','tray-eng-paused') {
+    $badge = $name -in 'tray-ru-paused','tray-eng-paused'
+    $source = if ($badge) { $name -replace '-paused$', '' } else { $name }
+    [xml]$svg = Get-Content -LiteralPath (Join-Path $assets "$source.svg") -Raw -Encoding UTF8
     if ($svg.svg.viewBox -ne '0 0 64 64' -or !$svg.svg.path) { throw "Invalid icon: $name" }
     $drawing = [Windows.Media.DrawingVisual]::new()
     $context = $drawing.RenderOpen()
+    $background = $true
     foreach ($path in $svg.svg.path) {
-        $ink = [Windows.Media.SolidColorBrush]::new([Windows.Media.ColorConverter]::ConvertFromString($path.fill))
+        $color = if (!$badge) { $path.fill } elseif ($background) { '#414D63' } else { '#FFFFFF' }
+        $ink = [Windows.Media.SolidColorBrush]::new([Windows.Media.ColorConverter]::ConvertFromString($color))
         $geometry = [Windows.Media.Geometry]::Parse($path.d)
+        if ($badge -and !$background) {
+            $context.PushTransform([Windows.Media.TranslateTransform]::new(0,9))
+        }
         $context.DrawGeometry($ink,$null,$geometry)
+        if ($badge -and !$background) { $context.Pop() }
+        $background = $false
+    }
+    if ($badge) {
+        $gold = [Windows.Media.SolidColorBrush]::new([Windows.Media.ColorConverter]::ConvertFromString('#FFCA32'))
+        $context.DrawGeometry($gold,$null,[Windows.Media.Geometry]::Parse('M20 4H28V18H20ZM36 4H44V18H36Z'))
     }
     $context.Close()
     $output = Join-Path $OutputDirectory "$name.ico"

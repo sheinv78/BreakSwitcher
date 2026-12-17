@@ -6,6 +6,7 @@ fn main() {
     for source in [
         "assets/tray-ru.svg",
         "assets/tray-eng.svg",
+        "assets/tray-paused.svg",
         "scripts/Build-TrayIcons.ps1",
     ] {
         println!("cargo:rerun-if-changed={source}");
@@ -33,13 +34,51 @@ fn main() {
     let version = env!("CARGO_PKG_VERSION");
     let numbers = version.replace('.', ",");
     fs::copy("assets/breakswitcher.ico", out.join("app.ico")).unwrap();
+    let dialog = |id: u16, height: u16, footer: &str| {
+        format!(
+            r#"
+{id} DIALOGEX 0, 0, 206, {height}
+STYLE 0x80C800C0
+CAPTION "BreakSwitcher {version}"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+    ICON 1, 106, 12, 14, 21, 21
+    LTEXT "", 101, 42, 9, 155, 15
+    LTEXT "", 102, 42, 26, 155, 16
+    CONTROL "", -1, "STATIC", 0x50000010, 0, 46, 206, 1
+    DEFPUSHBUTTON "Пауза", 103, 12, 56, 88, 21
+    PUSHBUTTON "Выход", 104, 106, 56, 88, 21
+{footer}
+END
+"#
+        )
+    };
+    let compact = dialog(100, 88, "");
+    let with_updates = dialog(
+        110,
+        130,
+        r#"
+    CONTROL "", -1, "STATIC", 0x50000010, 0, 87, 206, 1
+    LTEXT "Автообновление включено", 109, 12, 95, 114, 12
+    LTEXT "", 108, 12, 108, 114, 15
+    PUSHBUTTON "Проверить", 107, 131, 97, 63, 21
+"#,
+    );
     fs::write(
         out.join("app.rc"),
         format!(
             r#"
+#pragma code_page(65001)
 1 ICON "app.ico"
 2 ICON "tray-ru.ico"
 3 ICON "tray-eng.ico"
+4 ICON "tray-paused.ico"
+5 ICON "tray-ru-paused.ico"
+6 ICON "tray-eng-paused.ico"
+
+{compact}
+{with_updates}
+
 LICENSE RCDATA "LICENSE"
 THIRD_PARTY_NOTICES RCDATA "THIRD_PARTY_NOTICES.txt"
 1 VERSIONINFO
@@ -89,4 +128,7 @@ END
     assert!(status.success(), "Resource compilation failed");
     println!("cargo:rustc-link-arg={}", out.join("app.res").display());
     println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+    println!(
+        "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+    );
 }
