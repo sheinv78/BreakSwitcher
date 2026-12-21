@@ -1,4 +1,4 @@
-use crate::convert::{self, LIMIT, Layout};
+use crate::convert::{self, LIMIT, Layout, SELECTION_LIMIT};
 use std::{
     ptr::null_mut,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -7,6 +7,10 @@ use std::{
 use windows::Win32::{System::Com::*, UI::Accessibility::*};
 use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
+mod clipboard;
+pub mod hotkey;
+mod native;
+mod sound;
 mod typing;
 pub use typing::{REFRESH, Watch};
 
@@ -88,12 +92,13 @@ impl Focus {
         }
     }
 
-    fn toggle(self) -> Option<()> {
+    fn toggle(self) -> Option<usize> {
         let target = keyboard(self.keyboard, opposite(self.keyboard)?)?;
-        if self.unchanged() {
-            self.switch(target);
+        if !self.unchanged() {
+            return None;
         }
-        Some(())
+        self.switch(target);
+        Some(target)
     }
 }
 
@@ -165,7 +170,10 @@ fn selection(pattern: &IUIAutomationTextPattern) -> Option<IUIAutomationTextRang
 }
 
 fn text(range: &IUIAutomationTextRange) -> Option<String> {
-    let content = unsafe { range.GetText((LIMIT + 2) as i32).ok()? };
+    let content = unsafe { range.GetText((SELECTION_LIMIT + 1) as i32).ok()? };
+    if content.len() > SELECTION_LIMIT {
+        return None;
+    }
     String::from_utf16(&content).ok()
 }
 
@@ -388,6 +396,7 @@ fn events(value: &str) -> Vec<INPUT> {
                     ki: KEYBDINPUT {
                         wScan: unit,
                         dwFlags: KEYEVENTF_UNICODE | flags,
+                        dwExtraInfo: typing::OWN_INPUT,
                         ..Default::default()
                     },
                 },
@@ -460,7 +469,7 @@ fn is_descendant(
     }
 }
 
-fn correct(focus: Focus, started: Instant, recent: Option<typing::Recent>) -> Option<()> {
+fn correct(focus: Focus, started: Instant, recent: Option<typing::Recent>) -> Option<usize> {
     unsafe {
         let client = automation()?;
         if !focus.unchanged() {
@@ -476,6 +485,23 @@ fn correct(focus: Focus, started: Instant, recent: Option<typing::Recent>) -> Op
                 && focus.unchanged())
             .then_some(live)
         };
+        if !matches!(mode, Access::ReadOnly | Access::Protected) {
+            let allowed = || same_field().and_then(|e| access(&e, focus)) == Some(mode);
+            if native::is_scintilla(focus.field) {
+                if !allowed() {
+                    return None;
+                }
+                if let Some(target) =
+                    native::scintilla(focus, started + Duration::from_millis(1200), allowed)?
+                {
+                    return Some(target);
+                }
+            } else if let Some(result) =
+                clipboard::request(focus, &client, &element, recent.is_some(), allowed)
+            {
+                return result;
+            }
+        }
         match mode {
             Access::Protected | Access::LayoutOnly => {
                 same_field()?;
@@ -501,6 +527,21 @@ fn correct(focus: Focus, started: Instant, recent: Option<typing::Recent>) -> Op
             return focus.toggle();
         };
         let target = keyboard(focus.keyboard, edit.target)?;
+        if edit.selected && native::is_edit(focus.field) {
+            if !edit.matches(&edit.original) {
+                return None;
+            }
+            native::replace_edit(focus.field, &edit.before, &edit.after, || {
+                same_field().and_then(|e| access(&e, focus)) == Some(Access::Text)
+            })?;
+            focus.switch(target);
+            return Some(target);
+        }
+        // В произвольном поле перевод строки и табуляция могут отправить
+        // сообщение или перенести фокус. Не эмулируем такие клавиши.
+        if edit.after.chars().any(char::is_control) {
+            return None;
+        }
         let input = events(&edit.after);
         if !edit.matches(&edit.original) {
             return None;
@@ -530,7 +571,9 @@ fn correct(focus: Focus, started: Instant, recent: Option<typing::Recent>) -> Op
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        same_field()?;
+        if access(&same_field()?, focus)? != Access::Text || !focus.unchanged() {
+            return None;
+        }
         let sent = SendInput(
             input.len() as u32,
             input.as_ptr(),
@@ -543,30 +586,31 @@ fn correct(focus: Focus, started: Instant, recent: Option<typing::Recent>) -> Op
             return None;
         }
         focus.switch(target);
-        Some(())
+        Some(target)
     }
 }
 
-pub fn on_break() {
+fn on_hotkey(focus: Focus) {
     static BUSY: AtomicBool = AtomicBool::new(false);
-    if paused() {
+    if !focus.unchanged() {
         return;
     }
-    let Some(focus) = Focus::current() else {
-        return;
-    };
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
     let started = Instant::now();
     let recent = typing::recent(focus);
+    let play_sound = hotkey::settings().sound;
     // Запросы к провайдеру интерфейса выполняются вне потока трея.
     if std::thread::Builder::new()
         .spawn(move || {
             unsafe {
                 if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-                    correct(focus, started, recent);
+                    let target = correct(focus, started, recent);
                     CoUninitialize();
+                    if play_sound && let Some(target) = target {
+                        sound::confirm(focus, target);
+                    }
                 }
             }
             BUSY.store(false, Ordering::Release);
@@ -591,12 +635,21 @@ mod tests {
         // Скрытые поля принадлежат только тесту. Фокус, клавиатуру и буфер не трогаем.
         let (tx, rx) = std::sync::mpsc::channel();
         let owner = std::thread::spawn(move || unsafe {
-            let fields = [0, ES_PASSWORD, ES_READONLY].map(|style| {
+            let rich = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(w!("Msftedit.dll"));
+            assert!(!rich.is_null());
+            let fields = [
+                (w!("EDIT"), 0),
+                (w!("EDIT"), ES_PASSWORD),
+                (w!("EDIT"), ES_READONLY),
+                (w!("EDIT"), ES_MULTILINE | ES_AUTOVSCROLL),
+                (w!("RICHEDIT50W"), ES_MULTILINE | ES_AUTOVSCROLL),
+            ]
+            .map(|(class, style)| {
                 let field = CreateWindowExW(
                     0,
-                    w!("EDIT"),
+                    class,
                     w!("one Ghbdtn"),
-                    WS_POPUP | style as u32,
+                    WS_POPUP | (style | ES_AUTOHSCROLL) as u32,
                     0,
                     0,
                     300,
@@ -626,7 +679,7 @@ mod tests {
             {
                 let client: IUIAutomation2 =
                     CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
-                let [normal, password, locked] = fields.map(|hwnd| {
+                let [normal, password, locked, multiline, rich] = fields.map(|hwnd| {
                     client
                         .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as _))
                         .unwrap()
@@ -732,6 +785,57 @@ mod tests {
                 SendMessageW(hwnd, EM_SETREADONLY, 0, 0);
                 SetWindowTextW(fields[0] as _, w!(""));
                 assert!(matches!(Edit::read(&refresh()), Some(Action::Toggle)));
+                assert!(native::is_edit(focus.field));
+                let selected = "Ghbdtn? vbh! ".repeat(20);
+                let initial = format!("one {selected}two");
+                let value: Vec<_> = initial.encode_utf16().chain([0]).collect();
+                SetWindowTextW(hwnd, value.as_ptr());
+                SendMessageW(hwnd, EM_SETSEL, 4, (4 + selected.len()) as isize);
+                let edit = read(&refresh());
+                assert!(edit.selected);
+                assert_eq!(edit.before, selected);
+                assert_eq!(
+                    GetWindowLongW(hwnd, GWL_STYLE) & (ES_PASSWORD | ES_READONLY),
+                    0
+                );
+                let replace =
+                    |valid| native::replace_edit(focus.field, &edit.before, &edit.after, || valid);
+                assert!(replace(false).is_none());
+                assert!(edit.matches(&edit.original));
+                replace(true).unwrap();
+                let reverse = read(&refresh());
+                assert!(reverse.selected);
+                assert_eq!(reverse.before, "Привет, мир! ".repeat(20));
+                assert_eq!(reverse.after, selected);
+                assert_ne!(SendMessageW(hwnd, WM_UNDO, 0, 0), 0);
+                let mut content = vec![0u16; value.len()];
+                GetWindowTextW(hwnd, content.as_mut_ptr(), content.len() as i32);
+                assert_eq!(content, value);
+                let overlong: Vec<_> = "a"
+                    .repeat(SELECTION_LIMIT + 1)
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
+                SetWindowTextW(hwnd, overlong.as_ptr());
+                SendMessageW(hwnd, EM_SETSEL, 0, -1);
+                assert!(Edit::read(&refresh()).is_none());
+                for (field, element) in [(fields[3], &multiline), (fields[4], &rich)] {
+                    assert!(native::is_edit(field));
+                    SetWindowTextW(field as _, w!("one Ghbdtn?\r\n\tvbh! 💡 two"));
+                    // RichEdit нумерует перевод строки как одну позицию.
+                    let end = if field == fields[3] { 21 } else { 20 };
+                    SendMessageW(field as _, EM_SETSEL, 4, end);
+                    let edit = read(element);
+                    assert_eq!(edit.before.replace("\r\n", "\r"), "Ghbdtn?\r\tvbh! 💡");
+                    native::replace_edit(field, &edit.before, &edit.after, || true).unwrap();
+                    let refreshed = client
+                        .ElementFromHandle(windows::Win32::Foundation::HWND(field as _))
+                        .unwrap();
+                    let reverse = read(&refreshed);
+                    assert!(reverse.selected);
+                    assert_eq!(reverse.before.replace("\r\n", "\r"), "Привет,\r\tмир! 💡");
+                    assert_eq!(reverse.after, edit.before);
+                }
             }
             CoUninitialize();
             PostThreadMessageW(thread, WM_QUIT, 0, 0);

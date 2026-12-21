@@ -5,7 +5,9 @@ mod http;
 mod input;
 mod panel;
 mod update;
+use input::hotkey::{self, Binding, Settings};
 use std::{
+    path::Path,
     ptr::{null, null_mut},
     sync::OnceLock,
 };
@@ -13,14 +15,13 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::w,
 };
 
 const CLASS: *const u16 = w!("BreakSwitcher.Tray");
 const TRAY: u32 = WM_APP + 1;
-const HOTKEY: i32 = 1;
 const LAYOUT_TIMER: usize = 1;
 static RESTART: OnceLock<u32> = OnceLock::new();
 
@@ -38,7 +39,7 @@ fn tray(hwnd: HWND, operation: NOTIFY_ICON_MESSAGE) -> bool {
         let (resource, label) = match input::active_layout() {
             Some(convert::Layout::Russian) => (2, "RU"),
             Some(convert::Layout::English) => (3, "ENG"),
-            None => (1, "Pause/Break"),
+            None => (1, "Другая раскладка"),
         };
         let paused = input::paused();
         let resource = if paused { resource + 3 } else { resource };
@@ -73,26 +74,42 @@ fn tray(hwnd: HWND, operation: NOTIFY_ICON_MESSAGE) -> bool {
     }
 }
 
-fn register_hotkey(hwnd: HWND) -> bool {
-    unsafe { RegisterHotKey(hwnd, HOTKEY, MOD_NOREPEAT, VK_PAUSE as u32) != 0 }
+struct Running {
+    binding: Binding,
+    watch: input::Watch,
 }
 
-fn toggle(hwnd: HWND, watch: &mut Option<input::Watch>) -> Result<(), *const u16> {
-    if watch.is_some() {
-        if unsafe { UnregisterHotKey(hwnd, HOTKEY) } == 0 {
-            return Err(w!("Не удалось освободить Pause/Break."));
-        }
-        input::set_paused(true);
-        *watch = None;
-    } else {
-        if !register_hotkey(hwnd) {
-            return Err(w!(
-                "Не удалось занять Pause/Break. Освободите клавишу и нажмите «Запустить» ещё раз."
-            ));
-        }
+impl Running {
+    fn start(hwnd: HWND) -> Result<Self, *const u16> {
+        let binding = Binding::register(hwnd, hotkey::current())?;
         input::set_paused(false);
-        *watch = Some(input::Watch::start(hwnd));
+        Ok(Self {
+            binding,
+            watch: input::Watch::start(hwnd),
+        })
     }
+}
+
+fn apply_settings(
+    hwnd: HWND,
+    dir: &Path,
+    choice: Settings,
+    running: Option<&mut Running>,
+) -> Result<(), *const u16> {
+    if choice == hotkey::settings() {
+        return Ok(());
+    }
+    // Прежнее сочетание остаётся за нами до успешной записи настройки.
+    let binding = (choice.shortcut != hotkey::current())
+        .then(|| Binding::register(hwnd, choice.shortcut))
+        .transpose()?;
+    choice.save(dir).map_err(|_| {
+        w!("Не удалось сохранить настройку. Проверьте права на запись в папку программы.")
+    })?;
+    if let (Some(active), Some(binding)) = (running, binding) {
+        active.binding = binding;
+    }
+    hotkey::select(choice);
     Ok(())
 }
 
@@ -110,7 +127,6 @@ fn refresh_tray(hwnd: HWND) {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_HOTKEY if wp == HOTKEY as usize => input::on_break(),
             WM_TIMER if wp == LAYOUT_TIMER && GetForegroundWindow() != hwnd => {
                 refresh_tray(hwnd);
             }
@@ -122,10 +138,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_DESTROY => {
                 KillTimer(hwnd, LAYOUT_TIMER);
-                if !input::paused() {
-                    input::set_paused(true);
-                    UnregisterHotKey(hwnd, HOTKEY);
-                }
+                input::set_paused(true);
                 tray(hwnd, NIM_DELETE);
                 PostQuitMessage(0);
             }
@@ -180,23 +193,27 @@ fn run() -> Result<(), *const u16> {
         if hwnd.is_null() {
             return Err(w!("Не удалось создать окно."));
         }
+        hotkey::select(Settings::load(dir));
         let mut updater = update::Updater::new(dir);
         let dialog = panel::create(hwnd, updater.status());
         if dialog.is_null() {
             DestroyWindow(hwnd);
             return Err(w!("Не удалось создать окно управления."));
         }
-        if !register_hotkey(hwnd) {
-            DestroyWindow(hwnd);
-            return Err(w!(
-                "Не удалось занять Pause/Break. Закройте другие переключатели раскладки и запустите BreakSwitcher снова."
-            ));
-        }
+        let mut running = match Running::start(hwnd) {
+            Ok(active) => Some(active),
+            Err(reason) => {
+                input::set_paused(true);
+                panel::update(dialog);
+                panel::feedback(dialog, reason);
+                panel::show(dialog);
+                None
+            }
+        };
         if !tray(hwnd, NIM_ADD) || SetTimer(hwnd, LAYOUT_TIMER, 250, None) == 0 {
             DestroyWindow(hwnd);
             return Err(w!("Не удалось добавить значок в область уведомлений."));
         }
-        let mut watch = Some(input::Watch::start(hwnd));
         updater.tick(false);
         panel::update_check(dialog, updater.status());
         let mut message = MSG::default();
@@ -211,10 +228,13 @@ fn run() -> Result<(), *const u16> {
                     panel::update_check(dialog, updater.status());
                 }
             }
-            if let Some(watch) = &mut watch
-                && (message.message == input::REFRESH || timer)
-            {
-                watch.refresh();
+            if let Some(active) = &mut running {
+                if message.message == input::REFRESH || timer {
+                    active.watch.refresh();
+                }
+                if message.hwnd == hwnd {
+                    active.binding.handle(&message, dialog);
+                }
             }
             if message.message == input::REFRESH {
                 continue;
@@ -227,15 +247,40 @@ fn run() -> Result<(), *const u16> {
                         updater.tick(true);
                         panel::update_check(dialog, updater.status());
                     }
-                    panel::TOGGLE => match toggle(hwnd, &mut watch) {
-                        Ok(()) => {
-                            panel::update(dialog);
-                            refresh_tray(hwnd);
+                    panel::APPLY => {
+                        match apply_settings(hwnd, dir, panel::settings(dialog), running.as_mut()) {
+                            Ok(()) => {
+                                panel::reset_settings(dialog);
+                                panel::update(dialog);
+                                if running.is_none() {
+                                    panel::feedback(
+                                        dialog,
+                                        w!(
+                                            "Сохранено. Нажмите «Запустить», чтобы включить исправление."
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(reason) => panel::feedback(dialog, reason),
                         }
-                        Err(reason) => {
-                            MessageBoxW(hwnd, reason, w!("BreakSwitcher"), MB_OK | MB_ICONWARNING);
+                    }
+                    panel::TOGGLE => {
+                        if running.is_some() {
+                            input::set_paused(true);
+                            running = None;
+                        } else {
+                            match Running::start(hwnd) {
+                                Ok(active) => running = Some(active),
+                                Err(reason) => {
+                                    panel::feedback(dialog, reason);
+                                    panel::show(dialog);
+                                    continue;
+                                }
+                            }
                         }
-                    },
+                        panel::update(dialog);
+                        refresh_tray(hwnd);
+                    }
                     panel::EXIT => {
                         DestroyWindow(hwnd);
                     }

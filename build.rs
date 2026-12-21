@@ -37,31 +37,36 @@ fn main() {
     let dialog = |id: u16, height: u16, footer: &str| {
         format!(
             r#"
-{id} DIALOGEX 0, 0, 206, {height}
+{id} DIALOGEX 0, 0, 232, {height}
 STYLE 0x80C800C0
 CAPTION "BreakSwitcher {version}"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
     ICON 1, 106, 12, 14, 21, 21
-    LTEXT "", 101, 42, 9, 155, 15
-    LTEXT "", 102, 42, 26, 155, 16
-    CONTROL "", -1, "STATIC", 0x50000010, 0, 46, 206, 1
-    DEFPUSHBUTTON "Пауза", 103, 12, 56, 88, 21
-    PUSHBUTTON "Выход", 104, 106, 56, 88, 21
+    LTEXT "", 101, 42, 9, 178, 15
+    LTEXT "", 102, 42, 26, 178, 16
+    GROUPBOX "Горячая клавиша", -1, 12, 44, 208, 116
+    EDITTEXT 115, 22, 59, 188, 18, 0x00000881
+    LTEXT "", 116, 22, 82, 188, 25
+    AUTOCHECKBOX "Звук при переключении", 113, 22, 109, 188, 13
+    PUSHBUTTON "Вернуть Pause/Break", 112, 22, 130, 97, 20
+    PUSHBUTTON "Применить", 117, 125, 130, 85, 20
+    PUSHBUTTON "Пауза", 103, 12, 169, 101, 21
+    PUSHBUTTON "Выход", 104, 119, 169, 101, 21
 {footer}
 END
 "#
         )
     };
-    let compact = dialog(100, 88, "");
+    let compact = dialog(100, 201, "");
     let with_updates = dialog(
         110,
-        130,
+        243,
         r#"
-    CONTROL "", -1, "STATIC", 0x50000010, 0, 87, 206, 1
-    LTEXT "Автообновление включено", 109, 12, 95, 114, 12
-    LTEXT "", 108, 12, 108, 114, 15
-    PUSHBUTTON "Проверить", 107, 131, 97, 63, 21
+    CONTROL "", -1, "STATIC", 0x50000010, 0, 200, 232, 1
+    LTEXT "Автообновление включено", 109, 12, 208, 128, 12
+    LTEXT "", 108, 12, 221, 128, 15
+    PUSHBUTTON "Проверить", 107, 148, 210, 72, 21
 "#,
     );
     fs::write(

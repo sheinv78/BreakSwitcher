@@ -31,9 +31,9 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Messages]
 WelcomeLabel1=Установка BreakSwitcher
-WelcomeLabel2=Версия {#AppVersion} для Windows x64. Закройте другие переключатели, которые используют Pause/Break.
+WelcomeLabel2=Версия {#AppVersion} для Windows x64. Исправляйте раскладку по Pause/Break, двойному нажатию Shift или своему сочетанию клавиш.
 FinishedHeadingLabel=BreakSwitcher установлен
-FinishedLabel=Наберите ghbdtn и нажмите Pause/Break. Получится «привет». Для выхода щёлкните по значку в трее.
+FinishedLabel=Наберите ghbdtn и нажмите Pause/Break. Получится «привет». Чтобы сменить горячую клавишу, щёлкните по значку в трее.
 
 [Tasks]
 Name: "autostart"; Description: "Запускать при входе в Windows"; Flags: unchecked
@@ -53,6 +53,7 @@ Type: files; Name: "{userstartup}\BreakSwitcher.lnk"; Tasks: not autostart
 Type: files; Name: "{app}\updates.enabled"; Tasks: not updates
 
 [UninstallDelete]
+Type: files; Name: "{app}\BreakSwitcher.ini"
 Type: files; Name: "{app}\updates.enabled"
 Type: files; Name: "{app}\last-check"
 Type: files; Name: "{app}\pending-setup.exe"

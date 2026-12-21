@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 };
 
 const CARET_SETTLE_DELAY: Duration = Duration::from_millis(80);
-const OWN_INPUT: usize = 0x42525357;
+pub(super) const OWN_INPUT: usize = 0x42525357;
 pub const REFRESH: u32 = WM_APP + 2;
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
@@ -109,18 +109,18 @@ impl Typing {
 
 type Pending = Arc<Mutex<Option<Typing>>>;
 
-struct Hooks {
+pub(super) struct Hooks {
     keyboard: HHOOK,
     mouse: HHOOK,
 }
 
 impl Hooks {
-    fn attach() -> Option<Self> {
+    pub(super) fn attach(key: HOOKPROC, mouse: HOOKPROC) -> Option<Self> {
         unsafe {
             let module = GetModuleHandleW(null());
             let hooks = Self {
-                keyboard: SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_event), module, 0),
-                mouse: SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_event), module, 0),
+                keyboard: SetWindowsHookExW(WH_KEYBOARD_LL, key, module, 0),
+                mouse: SetWindowsHookExW(WH_MOUSE_LL, mouse, module, 0),
             };
             (!hooks.keyboard.is_null() && !hooks.mouse.is_null()).then_some(hooks)
         }
@@ -153,7 +153,7 @@ impl Session {
 
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
-    static TRAY: Cell<HWND> = const { Cell::new(null_mut()) };
+    pub(super) static TRAY: Cell<HWND> = const { Cell::new(null_mut()) };
     static DIRTY: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -186,7 +186,10 @@ unsafe extern "system" fn focus_changed(
                 invalidate();
             }
         }
-        EVENT_OBJECT_FOCUS | EVENT_SYSTEM_FOREGROUND => invalidate(),
+        EVENT_OBJECT_FOCUS | EVENT_SYSTEM_FOREGROUND => {
+            super::hotkey::cancel();
+            invalidate();
+        }
         _ => {}
     }
 }
@@ -275,7 +278,7 @@ impl Watch {
             };
             if let Some(s) = slot {
                 if s.hooks.is_none() && s.allowed.load(Ordering::Acquire) {
-                    s.hooks = Hooks::attach();
+                    s.hooks = Hooks::attach(Some(key_event), Some(mouse_event));
                     if position != s.initial
                         && let Ok(mut typing) = s.typing.lock()
                     {
@@ -348,15 +351,12 @@ unsafe extern "system" fn mouse_event(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
 unsafe extern "system" fn key_event(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 && matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
         let key = unsafe { &*(lp as *const KBDLLHOOKSTRUCT) };
+        if key.dwExtraInfo == OWN_INPUT || super::hotkey::current().preserves_word(key) {
+            return unsafe { CallNextHookEx(null_mut(), code, wp, lp) };
+        }
         if key.vkCode as u16 == VK_TAB {
             invalidate();
-        } else if !DIRTY.get()
-            && key.dwExtraInfo != OWN_INPUT
-            && !matches!(
-                key.vkCode as u16,
-                VK_PAUSE | VK_SHIFT | VK_LSHIFT | VK_RSHIFT
-            )
-        {
+        } else if !DIRTY.get() {
             REVISION.fetch_add(1, Ordering::Relaxed);
             SESSION.with_borrow(|s| {
                 if let Some(s) = s
@@ -485,7 +485,7 @@ fn send(input: &[INPUT]) -> bool {
 }
 
 impl Recent {
-    pub(super) fn apply(self, focus: Focus, same_field: impl Fn() -> bool) -> Option<()> {
+    pub(super) fn apply(self, focus: Focus, same_field: impl Fn() -> bool) -> Option<usize> {
         let unchanged = || self.revision == REVISION.load(Ordering::Relaxed) && focus.unchanged();
         let mut typing = self.typing;
         if !typing.covers_word(focus, self.position) {
@@ -494,10 +494,7 @@ impl Recent {
         let change = convert::change(&typing.word.text, false)?;
         let target = keyboard(focus.keyboard, change.target)?;
         let selection = selection_keys(change.original.chars().count());
-        let mut input = events(&change.replacement);
-        for event in &mut input {
-            event.Anonymous.ki.dwExtraInfo = OWN_INPUT;
-        }
+        let input = events(&change.replacement);
 
         if !unchanged() || active_caret()? != (focus, self.position) || !send(&selection) {
             return None;
@@ -529,7 +526,7 @@ impl Recent {
             typing.last_input = Instant::now();
             *pending = Some(typing);
         }
-        Some(())
+        Some(target)
     }
 }
 

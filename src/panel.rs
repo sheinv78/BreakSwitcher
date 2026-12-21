@@ -1,15 +1,28 @@
+mod recording;
+
+use std::cell::Cell;
 use std::ptr::{null, null_mut};
 use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
+        UI::{
+            Controls::{BST_CHECKED, CheckDlgButton, IsDlgButtonChecked},
+            Input::KeyboardAndMouse::EnableWindow,
+            WindowsAndMessaging::*,
+        },
     },
     core::{PCWSTR, w},
 };
 
-use crate::{input, update::Status};
+use crate::{
+    input::{
+        self,
+        hotkey::{self, PAUSE, Shortcut},
+    },
+    update::Status,
+};
 
 // Номера диалога и его элементов заданы в ресурсе DIALOGEX.
 const DIALOG: usize = 100;
@@ -24,6 +37,15 @@ const CHECK_STATUS: i32 = 108;
 const CHECK_TITLE: i32 = 109;
 const DIALOG_WITH_UPDATES: usize = 110;
 pub const MENU: usize = 111;
+const RESET: usize = 112;
+const SOUND: i32 = 113;
+const FIELD: i32 = 115;
+const HELP: i32 = 116;
+pub const APPLY: usize = 117;
+
+thread_local! {
+    static CHOICE: Cell<Shortcut> = const { Cell::new(PAUSE) };
+}
 
 fn toggle_label() -> PCWSTR {
     if input::paused() {
@@ -111,12 +133,66 @@ pub fn update_check(dialog: HWND, status: Status) {
     }
 }
 
+fn shortcut() -> Shortcut {
+    CHOICE.get()
+}
+
+pub fn settings(dialog: HWND) -> hotkey::Settings {
+    hotkey::Settings {
+        shortcut: shortcut(),
+        sound: unsafe { IsDlgButtonChecked(dialog, SOUND) == BST_CHECKED },
+    }
+}
+
+pub fn feedback(dialog: HWND, text: PCWSTR) {
+    unsafe {
+        SetDlgItemTextW(dialog, HELP, text);
+    }
+}
+
+fn set_field(dialog: HWND, text: &str) {
+    let label: Vec<_> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        SetDlgItemTextW(dialog, FIELD, label.as_ptr());
+    }
+}
+
+fn set_choice(dialog: HWND, choice: Shortcut) {
+    CHOICE.set(choice);
+    set_field(dialog, &choice.label());
+    let changed = settings(dialog) != hotkey::settings();
+    unsafe {
+        EnableWindow(GetDlgItem(dialog, APPLY as i32), changed as i32);
+        EnableWindow(GetDlgItem(dialog, RESET as i32), (choice != PAUSE) as i32);
+    }
+    feedback(
+        dialog,
+        if changed {
+            w!("Нажмите «Применить», чтобы сохранить настройки.")
+        } else {
+            w!("Нажмите в поле своё сочетание или дважды нажмите Shift.")
+        },
+    );
+}
+
+pub fn reset_settings(dialog: HWND) {
+    unsafe {
+        CheckDlgButton(dialog, SOUND, hotkey::settings().sound as u32);
+    }
+    set_choice(dialog, hotkey::current());
+}
+
 pub fn update(dialog: HWND) {
     unsafe {
+        let label: Vec<_> = hotkey::current()
+            .label()
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let (resource, status, hint) = if input::paused() {
             (4, w!("На паузе"), w!("Набор текста не отслеживается."))
         } else {
-            (1, w!("Работает"), w!("Нажмите Pause/Break для замены."))
+            (1, w!("Работает"), label.as_ptr())
         };
         let icon = LoadIconW(GetModuleHandleW(null()), resource as _);
         SendDlgItemMessageW(dialog, SYMBOL, STM_SETICON, icon as usize, 0);
@@ -153,18 +229,33 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, _: LPA
         match msg {
             WM_INITDIALOG => {
                 style_heading(dialog);
+                reset_settings(dialog);
                 update(dialog);
             }
-            WM_COMMAND if matches!(wp, TOGGLE | EXIT | CHECK) => {
+            WM_COMMAND if matches!(wp, TOGGLE | EXIT | CHECK | APPLY) => {
                 PostMessageW(GetWindow(dialog, GW_OWNER), WM_COMMAND, wp, 0);
             }
+            WM_COMMAND if wp == RESET => set_choice(dialog, PAUSE),
+            WM_COMMAND if wp == SOUND as usize => set_choice(dialog, shortcut()),
+            WM_COMMAND if wp & 0xffff == FIELD as usize => match (wp >> 16) as u32 {
+                EN_SETFOCUS => recording::start(dialog),
+                EN_KILLFOCUS => {
+                    recording::stop();
+                    set_field(dialog, &shortcut().label());
+                }
+                _ => return 0,
+            },
+            recording::RECORDED => recording::display(dialog),
             WM_CLOSE => {
+                recording::stop();
+                reset_settings(dialog);
                 ShowWindow(dialog, SW_HIDE);
             }
             WM_COMMAND if wp & 0xffff == IDCANCEL as usize => {
-                ShowWindow(dialog, SW_HIDE);
+                SendMessageW(dialog, WM_CLOSE, 0, 0);
             }
             WM_NCDESTROY => {
+                recording::stop();
                 let font = GetWindowLongPtrW(dialog, GWLP_USERDATA);
                 if font != 0 {
                     DeleteObject(font as _);
@@ -293,6 +384,19 @@ mod tests {
             let compact = create(owner, Status::Disabled);
             assert!(!compact.is_null());
             assert!(GetDlgItem(compact, CHECK as i32).is_null());
+            assert_eq!(shortcut(), PAUSE);
+            assert_eq!(title(GetDlgItem(compact, FIELD)), "Pause/Break");
+            set_choice(compact, Shortcut::chord(12, 0).unwrap());
+            assert_eq!(Some(shortcut()), Shortcut::chord(12, 0));
+            SendDlgItemMessageW(compact, RESET as i32, BM_CLICK, 0, 0);
+            assert_eq!(shortcut(), PAUSE);
+            set_choice(compact, Shortcut::chord(5, 0x25).unwrap());
+            assert_eq!(
+                title(GetDlgItem(compact, FIELD)),
+                "Левый Ctrl + Левый Shift + K"
+            );
+            SendMessageW(compact, WM_CLOSE, 0, 0);
+            assert_eq!(shortcut(), PAUSE);
             let offline = create_menu(Status::Disabled);
             assert_eq!(GetMenuState(offline, CHECK as u32, MF_BYCOMMAND), u32::MAX);
             DestroyMenu(offline);
@@ -360,7 +464,7 @@ mod tests {
                 DestroyMenu(popup);
             }
             update_check(dialog, Status::Current);
-            for command in [TOGGLE, EXIT, CHECK] {
+            for command in [TOGGLE, EXIT, CHECK, APPLY] {
                 SendMessageW(dialog, WM_COMMAND, command, 0);
                 let mut msg = MSG::default();
                 assert_ne!(
